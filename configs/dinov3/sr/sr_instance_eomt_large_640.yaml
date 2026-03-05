@@ -1,22 +1,48 @@
 trainer:
-  max_epochs: 12
+  devices: 1
+  max_epochs: 10
   check_val_every_n_epoch: 2
+  precision: 16-mixed # Use 16-bit mixed precision to fit in 6GB VRAM
+  accumulate_grad_batches: 4 # Effective batch size 16 = 4* 4
+  callbacks:
+    - class_path: lightning.pytorch.callbacks.ModelSummary
+      init_args:
+        max_depth: 3
+    - class_path: lightning.pytorch.callbacks.LearningRateMonitor
+      init_args:
+        logging_interval: epoch
+    - class_path: lightning.pytorch.callbacks.ModelCheckpoint
+      init_args:
+        monitor: "metrics/val_ap_all"
+        mode: max
+        save_top_k: 1
+        filename: "best-{epoch:02d}-map{metrics/val_ap_all:.3f}"
+        verbose: true
+    - class_path: lightning.pytorch.callbacks.EarlyStopping
+      init_args:
+        monitor: "metrics/val_ap_all"
+        mode: max        # higher mAP is better
+        patience: 2      # stop after 5 epochs without improvement
+        min_delta: 1e-4  # ignore negligible changes
+        strict: false    # don't crash before metric is first logged
+        verbose: true
   logger:
     class_path: lightning.pytorch.loggers.wandb.WandbLogger
     init_args:
       resume: allow
       project: "eomt"
-      name: "coco_instance_eomt_large_640_dinov3"
+      name: "coolblue_instance_eomt_large_640_dinov3"
 model:
   class_path: training.mask_classification_instance.MaskClassificationInstance
   init_args:
-    attn_mask_annealing_enabled: True
-    attn_mask_annealing_start_steps: [14782, 29564, 44346, 59128]
-    attn_mask_annealing_end_steps: [29564, 44346, 59128, 73910]
-    lr: 2e-4
+    attn_mask_annealing_enabled: False
+    lr: 1.3e-5 # Lower learning rate for fine-tuning
     llrd_l2_enabled: False
-    warmup_steps: [2000, 3000]
-    delta_weights: True
+    warmup_steps: [500, 1000]
+    delta_weights: True # Fine-tune from pretrained weights
+    load_ckpt_class_head: False # Ignore classification if other classes compared to COCO dataset
+    #num_classes: 80 # Keep 80 classes to load pretrained weights perfectly
+    ckpt_path: "weights/eomtL_coco_instance_640.bin"
     network:
       class_path: models.eomt.EoMT
       init_args:
@@ -26,4 +52,9 @@ model:
           init_args:
             backbone_name: facebook/dinov3-vitl16-pretrain-lvd1689m
 data:
-  class_path: datasets.coco_instance.COCOInstance
+  class_path: datasets.coolblue_instance.CoolblueInstance
+  init_args:
+    path: datasets/sr
+    #num_classes: 80 # Matches the model
+    batch_size: 4 
+    img_size: [640, 640]

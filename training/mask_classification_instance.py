@@ -146,6 +146,10 @@ class MaskClassificationInstance(LightningModule):
 
             self.update_metrics_instance(preds, targets, i)
 
+            # Log one image per validation epoch to WandB (first image, first batch only)
+            if batch_idx == 0 and not self.trainer.sanity_checking:
+                self.plot_instance(imgs[2], preds[2], targets_[2], log_prefix, i)
+
     def on_validation_epoch_end(self):
         self._on_eval_epoch_end_instance("val")
 

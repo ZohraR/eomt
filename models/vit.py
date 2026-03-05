@@ -23,10 +23,10 @@ class ViT(nn.Module):
         super().__init__()
 
         if "/" in backbone_name:
+            backbone = AutoModel.from_pretrained(backbone_name)
+            backbone.train()  # Switch to train mode (loaded in eval mode by default)
             self.backbone = self.transformers_to_timm(
-                AutoModel.from_pretrained(
-                    backbone_name,
-                ),
+                backbone,
                 img_size,
             )
         else:

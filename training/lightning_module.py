@@ -598,6 +598,50 @@ class LightningModule(lightning.LightningModule):
         self.trainer.logger.experiment.log({name: [wandb.Image(Image.open(buf))]})
 
     @torch.compiler.disable
+    def plot_instance(self, img, preds, targets, log_prefix, block_idx):
+        """Log one validation image with GT and predicted instance masks to WandB."""
+        img_np = img.cpu().numpy().transpose(1, 2, 0)  # H x W x C
+        # Normalise to [0, 1] if needed (uint8 input)
+        if img_np.max() > 1.0:
+            img_np = img_np / 255.0
+        img_np = img_np.clip(0, 1)
+
+        fig, axes = plt.subplots(1, 3, figsize=[15, 5])
+        mask_color = np.array([0.0, 1.0, 0.0])  # single green color for all masks
+
+        def overlay_masks(ax, base_img, masks):
+            overlay = base_img.copy()
+            for mask in masks:
+                m = mask.cpu().numpy().astype(bool)
+                overlay[m] = 0.5 * overlay[m] + 0.5 * mask_color
+            ax.imshow(overlay.clip(0, 1))
+            ax.axis("off")
+
+        axes[0].imshow(img_np)
+        axes[0].set_title("Input")
+        axes[0].axis("off")
+
+        overlay_masks(axes[1], img_np, targets["masks"])
+        axes[1].set_title(f"GT ({len(targets['masks'])} instances)")
+
+        # Sort predicted masks by score descending so best predictions are drawn last
+        scores = preds["scores"].cpu()
+        order = scores.argsort(descending=True)
+        sorted_masks = [preds["masks"][i] for i in order]
+        overlay_masks(axes[2], img_np, sorted_masks)
+        axes[2].set_title(f"Pred ({len(sorted_masks)} instances)")
+
+        buf = io.BytesIO()
+        plt.tight_layout()
+        plt.savefig(buf, facecolor="black")
+        plt.close(fig)
+        buf.seek(0)
+
+        block_postfix = self.block_postfix(block_idx)
+        name = f"{log_prefix}_pred_instance{block_postfix}"
+        self.trainer.logger.experiment.log({name: [wandb.Image(Image.open(buf))]})
+
+    @torch.compiler.disable
     def scale_img_size_semantic(self, size: tuple[int, int]):
         factor = max(
             self.img_size[0] / size[0],
