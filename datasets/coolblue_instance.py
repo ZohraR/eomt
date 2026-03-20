@@ -1,5 +1,4 @@
 import json
-import logging
 from pathlib import Path
 from typing import Union, Callable, Optional
 from torch.utils.data import DataLoader, Dataset as TorchDataset
@@ -7,7 +6,7 @@ from torchvision import tv_tensors
 from pycocotools import mask as coco_mask
 import torch
 from PIL import Image
-
+import logging
 from datasets.lightning_data_module import LightningDataModule
 from datasets.transforms import Transforms
 
@@ -22,9 +21,9 @@ CLASS_MAPPING = {
     5: 0,
 }
 
-
-MIN_POLYGON_COORDS = 6
 logger = logging.getLogger(__name__)
+MIN_POLYGON_COORDS = 6
+
 
 def _validate_rle(rle: dict) -> bool:
     """Check that an RLE dict has the required keys and non-empty counts."""
@@ -61,70 +60,93 @@ class CoolblueDataset(TorchDataset):
         split: str,
         transforms: Optional[Callable] = None,
         target_parser: Optional[Callable] = None,
-        class_mapping: dict = None,
+        sub_dirs: Optional[list] = None,
     ):
+        """
+        Args:
+            root_dir:   Root folder containing product sub-folders.
+            split:      Dataset split, e.g. "train" or "val".
+            transforms: Optional image/target transforms.
+            target_parser: Callable that converts raw annotations to tensors.
+            sub_dirs:   If given, only these named sub-folders are read from
+                        ``root_dir``.  Useful when the root contains many
+                        product folders and only a subset is wanted.
+                        Example: ["coolblue_2024_12", "coolblue_2025_01"]
+                        A ``FileNotFoundError`` is raised for any name that
+                        does not exist under ``root_dir``.
+                        When ``None`` (default) every sub-folder is scanned.
+        """
         self.transforms = transforms
         self.target_parser = target_parser
-        self.class_mapping = class_mapping or {1: 0, 2: 0, 3: 0, 4: 0, 5: 0}
 
-        # We store one list of "records" instead of 5 separate large structures
-        self.records = []
+        # These aggregate data across ALL selected sub-folders
+        self.images = []
+        self.labels_by_id = {}
+        self.polygons_by_id = {}
+        self.is_crowd_by_id = {}
+        self.img_dir_by_filename = {}
 
-        for sub in sorted(Path(root_dir).iterdir()):
-            if not sub.is_dir(): continue
-            
+        root = Path(root_dir)
+        if sub_dirs is not None:
+            # Only use the explicitly whitelisted folder names
+            candidates = []
+            for name in sub_dirs:
+                sub = root / name
+                if not sub.is_dir():
+                    raise FileNotFoundError(
+                        f"Whitelisted sub-folder '{name}' not found under '{root}'. "
+                        f"Available folders: {[d.name for d in sorted(root.iterdir()) if d.is_dir()]}"
+                    )
+                candidates.append(sub)
+        else:
+            # Original behaviour: scan every sub-folder
+            candidates = sorted(sub for sub in root.iterdir() if sub.is_dir())
+
+        for sub in candidates:
+
             img_dir = sub / "rgb"
             splits_dir = sub / "manual_split"
-            if not img_dir.exists() or not splits_dir.exists(): continue
+
+            if not img_dir.exists() or not splits_dir.exists():
+                continue
 
             for json_file in sorted(splits_dir.glob(f"{split}_*.json")):
                 with open(json_file) as f:
                     data = json.load(f)
 
-                # Temporary map for current file to link annotations to images
-                id_to_record_idx = {}
-                
-                for img_info in data["images"]:
-                    fname = Path(img_info["file_name"]).name
-                    record = {
-                        "info": img_info,
-                        "img_dir": img_dir,
-                        "annotations": []
-                    }
-                    id_to_record_idx[img_info["id"]] = len(self.records)
-                    self.records.append(record)
+                id_to_filename = {img["id"]: Path(img["file_name"]).name for img in data["images"]}
+
+                for img in data["images"]:
+                    fname = Path(img["file_name"]).name
+                    self.images.append(img)
+                    self.img_dir_by_filename[fname] = img_dir
+                    self.labels_by_id.setdefault(fname, {})
+                    self.polygons_by_id.setdefault(fname, {})
+                    self.is_crowd_by_id.setdefault(fname, {})
 
                 for ann in data.get("annotations", []):
-                    if ann["image_id"] in id_to_record_idx:
-                        idx = id_to_record_idx[ann["image_id"]]
-                        # Store only the necessary bits for the parser
-                        self.records[idx]["annotations"].append(ann)
+                    fname = id_to_filename[ann["image_id"]]
+                    ann_id = ann["id"]
+                    self.labels_by_id[fname][ann_id] = ann["category_id"]
+                    self.polygons_by_id[fname][ann_id] = ann["segmentation"]
+                    self.is_crowd_by_id[fname][ann_id] = bool(ann["iscrowd"])
 
     def __len__(self):
-        return len(self.records)
+        return len(self.images)
 
     def __getitem__(self, index: int):
-        record = self.records[index]
-        img_info = record["info"]
+        img_info = self.images[index]
         img_filename = Path(img_info["file_name"]).name
-        
-        # Load image
-        img_path = record["img_dir"] / img_filename
-        img = tv_tensors.Image(Image.open(img_path).convert("RGB"))
+        img_dir = self.img_dir_by_filename[img_filename]
 
-        # Reconstruct the dicts expected by the parser, but only for THIS image
-        # This keeps memory usage low because these dicts are destroyed after this call
-        local_polygons = {a["id"]: a["segmentation"] for a in record["annotations"]}
-        local_labels = {a["id"]: a["category_id"] for a in record["annotations"]}
-        local_crowd = {a["id"]: bool(a["iscrowd"]) for a in record["annotations"]}
+        img = tv_tensors.Image(Image.open(img_dir / img_filename).convert("RGB"))
 
         masks, labels, is_crowd = self.target_parser(
-            polygons_by_id=local_polygons,
-            labels_by_id=local_labels,
-            is_crowd_by_id=local_crowd,
+            polygons_by_id=self.polygons_by_id.get(img_filename, {}),
+            labels_by_id=self.labels_by_id.get(img_filename, {}),
+            is_crowd_by_id=self.is_crowd_by_id.get(img_filename, {}),
             width=img.shape[-1],
             height=img.shape[-2],
-            class_mapping=self.class_mapping # Pass mapping dynamically
         )
 
         if not masks:
@@ -147,6 +169,15 @@ class CoolblueDataset(TorchDataset):
 
 
 class CoolblueInstance(LightningDataModule):
+    # ---------------------------------------------------------------------------
+    # Hardcoded whitelist of sub-folder names to load from `path`.
+    # Set to None to load ALL sub-folders (original behaviour).
+    # Override this list to restrict which product datasets are used.
+    # ---------------------------------------------------------------------------
+    DEFAULT_SUB_DIRS: Optional[list] = [
+        "coolblue_2024_12"
+    ]
+
     def __init__(
         self,
         path,
@@ -157,7 +188,16 @@ class CoolblueInstance(LightningDataModule):
         color_jitter_enabled=False,
         scale_range=(0.1, 2.0),
         check_empty_targets=True,
+        sub_dirs: Optional[list] = None,
     ) -> None:
+        """
+        Args:
+            path:       Root folder that contains the product sub-folders
+                        (e.g. /var/data/datasets).
+            sub_dirs:   Explicit list of sub-folder names to use.  When
+                        ``None`` (default) ``DEFAULT_SUB_DIRS`` is used.
+                        Pass an empty list ``[]`` to scan every sub-folder.
+        """
         super().__init__(
             path=path,
             batch_size=batch_size,
@@ -166,6 +206,11 @@ class CoolblueInstance(LightningDataModule):
             img_size=img_size,
             check_empty_targets=check_empty_targets,
         )
+        # Resolve which sub-folders to use:
+        #   - explicit argument wins
+        #   - fall back to class-level DEFAULT_SUB_DIRS
+        #   - passing [] disables filtering (scan everything)
+        self.sub_dirs = sub_dirs if sub_dirs is not None else self.DEFAULT_SUB_DIRS
         self.save_hyperparameters(ignore=["_class_path"])
 
         self.transforms = Transforms(
@@ -248,11 +293,14 @@ class CoolblueInstance(LightningDataModule):
         return masks, labels, is_crowd
 
     def setup(self, stage: Union[str, None] = None) -> LightningDataModule:
+        sub_dirs = self.sub_dirs if self.sub_dirs else None   # [] → None → scan all
+
         self.train_dataset = CoolblueDataset(
             root_dir=Path(self.path),
             split="train",
             transforms=self.transforms,
             target_parser=self.target_parser,
+            sub_dirs=sub_dirs,
         )
 
         self.val_dataset = CoolblueDataset(
@@ -260,6 +308,15 @@ class CoolblueInstance(LightningDataModule):
             split="val",
             transforms=Transforms(img_size=self.img_size, color_jitter_enabled=False, scale_range=(1.0, 1.0)),
             target_parser=self.target_parser,
+            sub_dirs=sub_dirs,
+        )
+
+        self.test_dataset = CoolblueDataset(
+            root_dir=Path(self.path),
+            split="test",
+            transforms=None,
+            target_parser=self.target_parser,
+            sub_dirs=sub_dirs,
         )
 
         return self
@@ -276,6 +333,13 @@ class CoolblueInstance(LightningDataModule):
     def val_dataloader(self):
         return DataLoader(
             self.val_dataset,
+            collate_fn=self.eval_collate,
+            **self.dataloader_kwargs,
+        )
+
+    def test_dataloader(self):
+        return DataLoader(
+            self.test_dataset,
             collate_fn=self.eval_collate,
             **self.dataloader_kwargs,
         )

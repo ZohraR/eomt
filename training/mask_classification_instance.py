@@ -11,6 +11,7 @@ from typing import List, Optional
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torchmetrics.detection import MeanAveragePrecision
 
 from training.mask_classification_loss import MaskClassificationLoss
 from training.lightning_module import LightningModule
@@ -85,6 +86,70 @@ class MaskClassificationInstance(LightningModule):
 
         self.init_metrics_instance(self.network.num_blocks + 1 if self.network.masked_attn_enabled else 1)
 
+        # Separate metric tracker for training — only the last layer, updated each step,
+        # computed and reset once per epoch in on_train_epoch_end.
+        self.train_metrics = MeanAveragePrecision(iou_type="segm")
+
+    # ------------------------------------------------------------------
+    # Shared prediction decoder
+    # ------------------------------------------------------------------
+
+    @torch.no_grad()
+    def _decode_preds_for_image(
+        self,
+        mask_logits_j: torch.Tensor,   # [N, H, W]
+        class_logits_j: torch.Tensor,  # [N, num_classes+1]
+    ) -> dict:
+        """Decode raw logits for one image into masks/labels/scores dict.
+
+        Uses the same panoptic-style argmax competition applied in eval_step:
+        each pixel is exclusively assigned to the single highest-scoring query.
+        Segments that lost too many pixels (< overlap_thresh) are discarded.
+        """
+        scores = class_logits_j.softmax(dim=-1)[:, :-1]  # [N, C]
+        labels = (
+            torch.arange(scores.shape[-1], device=self.device)
+            .unsqueeze(0)
+            .repeat(scores.shape[0], 1)
+            .flatten(0, 1)
+        )
+
+        topk_scores, topk_indices = scores.flatten(0, 1).topk(
+            self.eval_top_k_instances, sorted=False
+        )
+        labels = labels[topk_indices]
+        topk_indices = topk_indices // scores.shape[-1]
+        mask_logits_j = mask_logits_j[topk_indices]      # [K, H, W]
+
+        # Argmax competition: every pixel belongs to exactly one query
+        probs = mask_logits_j.sigmoid()                                       # [K, H, W]
+        winner_map = (topk_scores[:, None, None] * probs).argmax(0)          # [H, W]
+
+        orig_masks     = probs >= 0.5
+        competed_masks = torch.stack([winner_map == k for k in range(len(probs))], dim=0)
+        final_masks    = orig_masks & competed_masks                          # [K, H, W]
+
+        orig_areas  = orig_masks.flatten(1).sum(1).float()
+        final_areas = final_masks.flatten(1).sum(1).float()
+        keep = (orig_areas > 0) & (
+            final_areas / orig_areas.clamp(min=1) >= self.overlap_thresh
+        )
+
+        masks       = final_masks[keep]
+        labels      = labels[keep]
+        topk_scores = topk_scores[keep]
+
+        mask_scores = (
+            probs[keep].flatten(1) * masks.float().flatten(1)
+        ).sum(1) / (masks.flatten(1).sum(1).float() + 1e-6)
+        final_scores = topk_scores * mask_scores
+
+        return dict(masks=masks, labels=labels, scores=final_scores)
+
+    # ------------------------------------------------------------------
+    # Eval step (validation + test)
+    # ------------------------------------------------------------------
+
     def eval_step(
         self,
         batch,
@@ -97,6 +162,15 @@ class MaskClassificationInstance(LightningModule):
         transformed_imgs = self.resize_and_pad_imgs_instance_panoptic(imgs)
         mask_logits_per_layer, class_logits_per_layer = self(transformed_imgs)
 
+        if log_prefix == "val" and len(mask_logits_per_layer) > 0:
+            losses = self.criterion(
+                masks_queries_logits=mask_logits_per_layer[-1],
+                class_queries_logits=class_logits_per_layer[-1],
+                targets=targets,
+            )
+            val_loss = self.criterion.loss_total(losses, lambda *a, **kw: None)
+            self.log("val_loss", val_loss, on_epoch=True, prog_bar=True, sync_dist=True)
+
         for i, (mask_logits, class_logits) in enumerate(
             list(zip(mask_logits_per_layer, class_logits_per_layer))
         ):
@@ -107,51 +181,104 @@ class MaskClassificationInstance(LightningModule):
 
             preds, targets_ = [], []
             for j in range(len(mask_logits)):
-                scores = class_logits[j].softmax(dim=-1)[:, :-1]
-                labels = (
-                    torch.arange(scores.shape[-1], device=self.device)
-                    .unsqueeze(0)
-                    .repeat(scores.shape[0], 1)
-                    .flatten(0, 1)
-                )
-
-                topk_scores, topk_indices = scores.flatten(0, 1).topk(
-                    self.eval_top_k_instances, sorted=False
-                )
-                labels = labels[topk_indices]
-
-                topk_indices = topk_indices // scores.shape[-1]
-                mask_logits[j] = mask_logits[j][topk_indices]
-
-                masks = mask_logits[j] > 0
-                mask_scores = (
-                    mask_logits[j].sigmoid().flatten(1) * masks.flatten(1)
-                ).sum(1) / (masks.flatten(1).sum(1) + 1e-6)
-                scores = topk_scores * mask_scores
-
-                preds.append(
-                    dict(
-                        masks=masks,
-                        labels=labels,
-                        scores=scores,
-                    )
-                )
-                targets_.append(
-                    dict(
+                pred = self._decode_preds_for_image(mask_logits[j], class_logits[j])
+                preds.append(pred)
+                t_dict = dict(
                         masks=targets[j]["masks"],
                         labels=targets[j]["labels"],
                         iscrowd=targets[j]["is_crowd"],
                     )
-                )
+                
+                if "img_path" in targets[j]:
+                    t_dict["img_path"] = targets[j]["img_path"]
+                targets_.append(t_dict)
 
             self.update_metrics_instance(preds, targets, i)
 
-            # Log one image per validation epoch to WandB (first image, first batch only)
-            if batch_idx == 0 and not self.trainer.sanity_checking:
-                self.plot_instance(imgs[2], preds[2], targets_[2], log_prefix, i)
+            # Log up to 5 images per validation epoch to WandB
+            # if not self.trainer.sanity_checking:
+            #     global_img_idx_start = batch_idx * len(imgs)
+            #     if global_img_idx_start < 5:
+            #         num_to_log = min(5 - global_img_idx_start, len(imgs))
+            #         for idx in range(num_to_log):
+            #             self.plot_instance(
+            #                 imgs[idx], 
+            #                 preds[idx], 
+            #                 targets_[idx], 
+            #                 log_prefix, 
+            #                 i, 
+            #                 img_idx=global_img_idx_start + idx
+            #             )
+            if not self.trainer.sanity_checking:
+                global_img_idx_start = batch_idx * len(imgs)
+                if log_prefix == "test" or global_img_idx_start < len(imgs):
+                    num_to_log = len(imgs)
+                    for idx in range(num_to_log):
+                        if i == len(mask_logits_per_layer) - 1:
+                            self.plot_instance(
+                                imgs[idx], 
+                                preds[idx], 
+                                targets_[idx], 
+                                log_prefix, 
+                                i, 
+                                img_idx=global_img_idx_start + idx,
+                                img_path=targets_[idx]["img_path"] if log_prefix == "test" else None 
+                            )
+
+
+    def training_step(self, batch, batch_idx):
+        imgs, targets = batch
+
+        img_sizes = [img.shape[-2:] for img in imgs]
+        transformed_imgs = self.resize_and_pad_imgs_instance_panoptic(imgs)
+
+        # Single forward pass — used for both loss and metrics
+        mask_logits_per_block, class_logits_per_block = self(transformed_imgs)
+
+        # ---- Loss (same logic as parent training_step) ----
+        losses_all_blocks = {}
+        for i, (mask_logits, class_logits) in enumerate(
+            list(zip(mask_logits_per_block, class_logits_per_block))
+        ):
+            losses = self.criterion(
+                masks_queries_logits=mask_logits,
+                class_queries_logits=class_logits,
+                targets=targets,
+            )
+            block_postfix = self.block_postfix(i)
+            losses = {f"{key}{block_postfix}": value for key, value in losses.items()}
+            losses_all_blocks |= losses
+
+        total_loss = self.criterion.loss_total(losses_all_blocks, self.log)
+
+        # ---- Training mAP — last layer only, no extra forward pass ----
+        ml = mask_logits_per_block[-1].detach()
+        cl = class_logits_per_block[-1].detach()
+
+        ml_interp = F.interpolate(ml, self.img_size, mode="bilinear")
+        ml_list   = self.revert_resize_and_pad_logits_instance_panoptic(ml_interp, img_sizes)
+
+        preds = [self._decode_preds_for_image(ml_list[j], cl[j]) for j in range(len(ml_list))]
+        self.train_metrics.update(preds, targets)
+
+        return total_loss
+
+    def on_train_epoch_end(self):
+        results = self.train_metrics.compute()
+        self.train_metrics.reset()
+        self._log_instance_ap_results(results, "train")
 
     def on_validation_epoch_end(self):
         self._on_eval_epoch_end_instance("val")
 
     def on_validation_end(self):
         self._on_eval_end_instance("val")
+
+    def test_step(self, batch, batch_idx):
+        return self.eval_step(batch, batch_idx, "test")
+
+    def on_test_epoch_end(self):
+        self._on_eval_epoch_end_instance("test")
+
+    def on_test_end(self):
+        self._on_eval_end_instance("test")

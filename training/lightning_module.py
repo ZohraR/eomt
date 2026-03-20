@@ -411,36 +411,43 @@ class LightningModule(lightning.LightningModule):
                 iou_all,
             )
 
+    def _log_instance_ap_results(self, results, log_prefix, block_postfix=""):
+        """Log all AP/AR metrics for one MeanAveragePrecision result dict."""
+        
+        # 1. Original format (Keep this so we don't break PyTorch Lightning ModelCheckpoints!)
+        self.log(f"metrics/{log_prefix}_ap_all{block_postfix}",        results["map"])
+        self.log(f"metrics/{log_prefix}_ap_small_all{block_postfix}",  results["map_small"])
+        self.log(f"metrics/{log_prefix}_ap_medium_all{block_postfix}", results["map_medium"])
+        self.log(f"metrics/{log_prefix}_ap_large_all{block_postfix}",  results["map_large"])
+        self.log(f"metrics/{log_prefix}_ap_50_all{block_postfix}",     results["map_50"])
+        self.log(f"metrics/{log_prefix}_ap_75_all{block_postfix}",     results["map_75"])
+        self.log(f"metrics/{log_prefix}_ar_1_all{block_postfix}",      results["mar_1"])
+        self.log(f"metrics/{log_prefix}_ar_10_all{block_postfix}",     results["mar_10"])
+        self.log(f"metrics/{log_prefix}_ar_100_all{block_postfix}",    results["mar_100"])
+        self.log(f"metrics/{log_prefix}_ar_small_all{block_postfix}",  results["mar_small"])
+        self.log(f"metrics/{log_prefix}_ar_medium_all{block_postfix}", results["mar_medium"])
+        self.log(f"metrics/{log_prefix}_ar_large_all{block_postfix}",  results["mar_large"])
+        
+        # 2. Grouped format (W&B automatically groups train/val/test lines onto same chart by prefix!)
+        self.log(f"metrics/ap_all{block_postfix}/{log_prefix}",        results["map"])
+        self.log(f"metrics/ap_small_all{block_postfix}/{log_prefix}",  results["map_small"])
+        self.log(f"metrics/ap_medium_all{block_postfix}/{log_prefix}", results["map_medium"])
+        self.log(f"metrics/ap_large_all{block_postfix}/{log_prefix}",  results["map_large"])
+        self.log(f"metrics/ap_50_all{block_postfix}/{log_prefix}",     results["map_50"])
+        self.log(f"metrics/ap_75_all{block_postfix}/{log_prefix}",     results["map_75"])
+        self.log(f"metrics/ar_1_all{block_postfix}/{log_prefix}",      results["mar_1"])
+        self.log(f"metrics/ar_10_all{block_postfix}/{log_prefix}",     results["mar_10"])
+        self.log(f"metrics/ar_100_all{block_postfix}/{log_prefix}",    results["mar_100"])
+        self.log(f"metrics/ar_small_all{block_postfix}/{log_prefix}",  results["mar_small"])
+        self.log(f"metrics/ar_medium_all{block_postfix}/{log_prefix}", results["mar_medium"])
+        self.log(f"metrics/ar_large_all{block_postfix}/{log_prefix}",  results["mar_large"])
+
     def _on_eval_epoch_end_instance(self, log_prefix):
         for i, metric in enumerate(self.metrics):  # type: ignore
             results = metric.compute()
             metric.reset()
+            self._log_instance_ap_results(results, log_prefix, self.block_postfix(i))
 
-            block_postfix = self.block_postfix(i)
-            self.log(
-                f"metrics/{log_prefix}_ap_all{block_postfix}",
-                results["map"],
-            )
-            self.log(
-                f"metrics/{log_prefix}_ap_small_all{block_postfix}",
-                results["map_small"],
-            )
-            self.log(
-                f"metrics/{log_prefix}_ap_medium_all{block_postfix}",
-                results["map_medium"],
-            )
-            self.log(
-                f"metrics/{log_prefix}_ap_large_all{block_postfix}",
-                results["map_large"],
-            )
-            self.log(
-                f"metrics/{log_prefix}_ap_50_all{block_postfix}",
-                results["map_50"],
-            )
-            self.log(
-                f"metrics/{log_prefix}_ap_75_all{block_postfix}",
-                results["map_75"],
-            )
 
     def _on_eval_epoch_end_panoptic(self, log_prefix, log_per_class=False):
         for i, metric in enumerate(self.metrics):  # type: ignore
@@ -598,48 +605,107 @@ class LightningModule(lightning.LightningModule):
         self.trainer.logger.experiment.log({name: [wandb.Image(Image.open(buf))]})
 
     @torch.compiler.disable
-    def plot_instance(self, img, preds, targets, log_prefix, block_idx):
+    def plot_instance(
+        self,
+        img,
+        preds,
+        targets,
+        log_prefix,
+        block_idx,
+        img_idx=0,
+        img_path: Optional[str] = None,
+    ):
         """Log one validation image with GT and predicted instance masks to WandB."""
         img_np = img.cpu().numpy().transpose(1, 2, 0)  # H x W x C
         # Normalise to [0, 1] if needed (uint8 input)
         if img_np.max() > 1.0:
             img_np = img_np / 255.0
         img_np = img_np.clip(0, 1)
-
+ 
         fig, axes = plt.subplots(1, 3, figsize=[15, 5])
-        mask_color = np.array([0.0, 1.0, 0.0])  # single green color for all masks
-
-        def overlay_masks(ax, base_img, masks):
+ 
+        # IMPROVEMENT: Add mask_scores to correctly weight overlapping predictions
+        def overlay_masks(ax, base_img, masks, mask_scores=None):
             overlay = base_img.copy()
-            for mask in masks:
-                m = mask.cpu().numpy().astype(bool)
-                overlay[m] = 0.5 * overlay[m] + 0.5 * mask_color
+            if len(masks) == 0:
+                ax.imshow(overlay.clip(0, 1))
+                ax.axis("off")
+                return
+ 
+            rng = np.random.default_rng(seed=42)
+            colors = rng.random((len(masks), 3))
+ 
+            # Stack all masks into [N, H, W]
+            mask_stack = torch.stack([m.float() for m in masks], dim=0)  # [N, H, W]
+            
+            if mask_scores is not None:
+                # Predictions: Weight spatial probability by the classification score
+                score_tensor = torch.tensor(mask_scores).view(-1, 1, 1).to(mask_stack.device)
+                competition_stack = mask_stack * score_tensor
+            else:
+                # Ground truth: No scores available, fallback to basic probabilities
+                competition_stack = mask_stack
+
+            # Argmax competition: each pixel is exclusively assigned to the highest-scoring mask
+            winner_map = competition_stack.argmax(dim=0).cpu().numpy()  # [H, W]
+ 
+            # Only color pixels where at least one mask was actually positive
+            any_positive = mask_stack.max(dim=0).values.cpu().numpy() > 0.5
+ 
+            for k, color in enumerate(colors):
+                pixel_mask = (winner_map == k) & any_positive
+                if pixel_mask.any():
+                    overlay[pixel_mask] = 0.5 * overlay[pixel_mask] + 0.5 * color
+ 
             ax.imshow(overlay.clip(0, 1))
             ax.axis("off")
-
+ 
         axes[0].imshow(img_np)
         axes[0].set_title("Input")
         axes[0].axis("off")
-
+ 
+        # GT doesn't have confidence scores, leave as None
         overlay_masks(axes[1], img_np, targets["masks"])
         axes[1].set_title(f"GT ({len(targets['masks'])} instances)")
-
+ 
         # Sort predicted masks by score descending so best predictions are drawn last
         scores = preds["scores"].cpu()
         order = scores.argsort(descending=True)
         sorted_masks = [preds["masks"][i] for i in order]
-        overlay_masks(axes[2], img_np, sorted_masks)
+        
+        # IMPROVEMENT: Sort the scores the exact same way and pass them in
+        sorted_scores = [scores[i].item() for i in order]
+        overlay_masks(axes[2], img_np, sorted_masks, mask_scores=sorted_scores)
         axes[2].set_title(f"Pred ({len(sorted_masks)} instances)")
-
+ 
         buf = io.BytesIO()
         plt.tight_layout()
         plt.savefig(buf, facecolor="black")
+ 
+        # Save locally if evaluating the test set, mirroring the input's subdirectory.
+        if log_prefix == "test":
+                import os
+                output_dir = "test_predictions"
+                img_filename = f"test_pred_{img_idx}.png"
+                
+                if "img_path" in targets:
+                    img_path = targets["img_path"]
+                    parent_dir = os.path.basename(os.path.dirname(img_path))
+                    output_dir = os.path.join(output_dir, parent_dir)
+                    img_filename = os.path.basename(img_path)
+                    
+                os.makedirs(output_dir, exist_ok=True)
+                local_path = os.path.join(output_dir, img_filename)
+                plt.savefig(local_path, facecolor="black")
+ 
         plt.close(fig)
         buf.seek(0)
-
+ 
         block_postfix = self.block_postfix(block_idx)
-        name = f"{log_prefix}_pred_instance{block_postfix}"
-        self.trainer.logger.experiment.log({name: [wandb.Image(Image.open(buf))]})
+        name = f"{log_prefix}_pred_instance_{img_idx}{block_postfix}"
+        
+        if self.trainer.logger and log_prefix != "test":
+            self.trainer.logger.experiment.log({name: [wandb.Image(Image.open(buf))]})
 
     @torch.compiler.disable
     def scale_img_size_semantic(self, size: tuple[int, int]):
