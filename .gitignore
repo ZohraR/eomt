@@ -6,6 +6,12 @@ wandb/
 weights/
 datasets/coco
 datasets/sr
+eomt/
+pixi.lock
+pixi.toml
+datasets/.dvc
+datasets/.dvcignore
+test_predictions
 Miniconda3-latest-Linux-x86_64.sh
 
 # Byte-compiled / optimized / DLL files

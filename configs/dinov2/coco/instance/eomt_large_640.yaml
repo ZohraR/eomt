@@ -21,3 +21,8 @@ model:
           class_path: models.vit.ViT
 data:
   class_path: datasets.coco_instance.COCOInstance
+  init_args:
+    path: datasets/sr/coolblue_2024_12
+    #num_classes: 80 # Matches the model
+    batch_size: 4 
+    img_size: [640, 640]

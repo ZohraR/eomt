@@ -103,6 +103,14 @@ class Transforms(nn.Module):
 
         target = self._filter(target, ~target["is_crowd"])
 
+        # If there are no valid masks after filtering out crowds, resize and return
+        valid_orig = target["masks"].flatten(1).any(1)
+        if not valid_orig.any():
+            img_orig, target_orig = self.scale_jitter(img_orig, target_orig)
+            img_orig, target_orig = self.pad(img_orig, target_orig)
+            img_orig, target_orig = self.random_crop(img_orig, target_orig)
+            return img_orig, target_orig
+
         img = self.color_jitter(img)
         img, target = self.random_horizontal_flip(img, target)
         img, target = self.scale_jitter(img, target)
@@ -111,7 +119,10 @@ class Transforms(nn.Module):
 
         valid = target["masks"].flatten(1).any(1)
         if not valid.any():
-            return self(img_orig, target_orig)
+            img, target = self.scale_jitter(img_orig, target_orig)
+            img, target = self.pad(img, target)
+            img, target = self.random_crop(img, target)
+            return img, target
 
         target = self._filter(target, valid)
 

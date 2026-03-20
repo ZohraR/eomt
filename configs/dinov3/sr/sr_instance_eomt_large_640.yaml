@@ -1,22 +1,46 @@
 trainer:
-  max_epochs: 12
+  devices: 1
+  max_epochs: 50
   check_val_every_n_epoch: 2
+  precision: 16-mixed # Use 16-bit mixed precision to fit in 6GB VRAM
+  accumulate_grad_batches: 4 # Effective batch size 16 = 4* 4
+  callbacks:
+    - class_path: lightning.pytorch.callbacks.ModelSummary
+      init_args:
+        max_depth: 3
+    - class_path: lightning.pytorch.callbacks.LearningRateMonitor
+      init_args:
+        logging_interval: epoch
+    - class_path: lightning.pytorch.callbacks.ModelCheckpoint
+      init_args:
+        monitor: "metrics/val_ap_all"
+        mode: max
+        save_top_k: 1
+        filename: "best-{epoch:02d}-map{metrics/val_ap_all:.3f}"
+        verbose: true
   logger:
     class_path: lightning.pytorch.loggers.wandb.WandbLogger
     init_args:
       resume: allow
       project: "eomt"
-      name: "coco_instance_eomt_large_640_dinov3"
+      name: "Train_AugmentedCB_MaskAnnealing_FullData"
 model:
   class_path: training.mask_classification_instance.MaskClassificationInstance
   init_args:
     attn_mask_annealing_enabled: True
-    attn_mask_annealing_start_steps: [14782, 29564, 44346, 59128]
-    attn_mask_annealing_end_steps: [29564, 44346, 59128, 73910]
-    lr: 2e-4
+    attn_mask_annealing_start_steps: [0, 8000, 12000, 16000]
+    attn_mask_annealing_end_steps: [3000, 12000, 16000, 20000]
+    mask_coefficient: 5.0
+    dice_coefficient: 5.0
+    class_coefficient: 2.0
+    no_object_coefficient: 0.3  # raise to ~0.3 to suppress spurious detections
+    lr: 0.7e-5 # Lower learning rate for fine-tuning
     llrd_l2_enabled: False
-    warmup_steps: [2000, 3000]
-    delta_weights: True
+    warmup_steps: [1000, 2000]
+    delta_weights: True # Fine-tune from pretrained weights
+    load_ckpt_class_head: False # Ignore classification if other classes compared to COCO dataset
+    #num_classes: 80 # Keep 80 classes to load pretrained weights perfectly
+    ckpt_path: "weights/eomtL_coco_instance_640.bin"
     network:
       class_path: models.eomt.EoMT
       init_args:
@@ -26,4 +50,57 @@ model:
           init_args:
             backbone_name: facebook/dinov3-vitl16-pretrain-lvd1689m
 data:
-  class_path: datasets.coco_instance.COCOInstance
+  class_path: datasets.coolblue_instance.CoolblueInstance
+  init_args:
+    path: /var/data    # root folder containing all product sub-folders
+    sub_dirs:                         # whitelist: only these sub-folders are loaded
+      - datasets/datasets/bol
+      - datasets/datasets/autostore
+      - datasets/datasets/armbench-segmentation-0.1
+      - datasets/datasets/coolblue_2023_06_22
+      - datasets/datasets/coolblue_2023_07_14
+      - datasets/datasets/coolblue_2024_05_27
+      - datasets/datasets/coolblue_2024_06
+      - datasets/datasets/coolblue_2024_09
+      - datasets/datasets/coolblue_2024_10
+      - datasets/datasets/coolblue_2024_12
+      - datasets/datasets/sr0000319_2025_03
+      - datasets/datasets/sr0000631_2025_03
+      - datasets/datasets/next
+      - datasets/datasets/vi
+      - workspaces/gcorvi/datasets/augmentation_20240617_160726 # coolblue(2023_06_22, 2023_07_14, 2024_05_27)
+      - workspaces/gcorvi/datasets/augmentation_20240617_160747 # coolblue(2023_06_22, 2023_07_14, 2024_05_27)
+      - workspaces/gcorvi/datasets/augmentation_20240617_160818 # coolblue(2023_06_22, 2023_07_14, 2024_05_27)
+      - workspaces/gcorvi/datasets/augmentation1_splits # armbench + autostore + bol + next + vi (all splits)
+      - workspaces/gcorvi/datasets/augmentation2_splits # armbench + autostore + bol + next + vi (all splits)
+      - workspaces/gcorvi/datasets/augmentation3_splits # armbench + autostore + bol + next + vi (all splits)
+      - workspaces/gcorvi/datasets/augmentation_20240913_135117 # coolblue_2024_06
+      - workspaces/gcorvi/datasets/augmentation_20240913_135219 # coolblue_2024_06
+      - workspaces/gcorvi/datasets/augmentation_20240913_135426 # coolblue_2024_06
+      - workspaces/gcorvi/datasets/augmentation_20241004_080249 # coolblue_2024_09
+      - workspaces/gcorvi/datasets/augmentation_20241004_080455 # coolblue_2024_09
+      - workspaces/gcorvi/datasets/augmentation_20241004_080811 # coolblue_2024_09
+      - workspaces/gcorvi/datasets/augmentation_20241101_105200 # coolblue_2024_10
+      - workspaces/gcorvi/datasets/augmentation_20241101_105248 # coolblue_2024_10
+      - workspaces/gcorvi/datasets/augmentation_20241101_105326 # coolblue_2024_10
+      - workspaces/gcorvi/datasets/augmentation_20241212_105332 # coolblue_２０２４＿１１
+      - workspaces/gcorvi/datasets/augmentation_20241212_105503 # coolblue_２０２４＿１１
+      - workspaces/gcorvi/datasets/augmentation_20241212_110914 # coolblue_2₀₂₄₉₁₃₅₄₂₆ # coolblue_２０２４＿１１
+      - workspaces/gcorvi/datasets/augmentation_20250201_123809 # coolblue_２０２４＿１２ (shop, b+) + targeted (shop, b+)
+      - workspaces/gcorvi/datasets/augmentation_20250201_124904 # coolblue_2024_12 (shop, b+) + targeted (shop, b+)
+      - workspaces/gcorvi/datasets/augmentation_20250201_124918 # coolblue_2024_12 (shop, b+) + targeted (shop, b+)
+      - workspaces/gcorvi/datasets/sr0000319_2025_03 # shop, includes old coolblue_2024_11
+      - workspaces/gcorvi/datasets/sr0000631_2025_03 # b+
+      - workspaces/gcorvi/datasets/augmentation_20250327_113451 #sr0000319_2025_03
+      - workspaces/gcorvi/datasets/augmentation_20250327_114751 #sr0000319_２０２５＿０３
+      - workspaces/gcorvi/datasets/augmentation_20250327_122703 #sr００００３１９＿２０２５＿０３
+      - workspaces/gcorvi/datasets/augmentation_20250327_124115 #sr００００６３１＿２０２５＿０３
+      - workspaces/gcorvi/datasets/augmentation_20250327_125051 #sr0000631_2₀₂₅＿₀₃
+      - workspaces/gcorvi/datasets/augmentation_20250327_125611 #sr₀₀₀₀₆₃₁₂₀₂₅₀₃
+      - workspaces/gcorvi/datasets/augmentation_20260107_140915 # coolblue_2026_01_07 (shop, b+, x7)
+      - workspaces/gcorvi/datasets/augmentation_20260107_140956 # coolblue_2026_01_07 (shop, b+, x7)
+      - workspaces/gcorvi/datasets/augmentation_20260107_141135 # coolblue_2026_01_07 (shop, b+, x7)
+    #num_classes: 80 # Matches the model
+    batch_size: 4
+    img_size: [640, 640]
+

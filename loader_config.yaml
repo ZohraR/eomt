@@ -1,0 +1,29 @@
+# Dataset root folder — must contain the sub-folders listed below
+path: /var/data/datasets/datasets
+
+# Sub-folders to load from `path`.
+# - Remove this key entirely to fall back to CoolblueInstance.DEFAULT_SUB_DIRS.
+# - Set to [] to scan ALL sub-folders under `path`.
+sub_dirs:
+      - bol
+      - autostore
+      - armbench-segmentation-0.1
+      - coolblue_2023_06_22
+      - coolblue_2023_07_14
+      - coolblue_2024_05_27
+      - coolblue_2024_06
+      - coolblue_2024_09
+      - coolblue_2024_10
+      - coolblue_2024_12
+      #- coolblue_2024_12_12
+      - sr0000319_2025_03
+      - sr0000631_2025_03
+      #- coolblue_bplus_targeted_2025_01
+      #- coolblue_shop_targeted_2025_01
+      - next
+      - vi
+# DataLoader settings
+batch_size: 4
+img_size: [640, 640]
+num_classes: 80
+filter: null

@@ -1,0 +1,77 @@
+trainer:
+  devices: 1
+  max_epochs: 30
+  check_val_every_n_epoch: 2
+  precision: 16-mixed # Use 16-bit mixed precision to fit in 6GB VRAM
+  accumulate_grad_batches: 4 # Effective batch size 16 = 4* 4
+  callbacks:
+    - class_path: lightning.pytorch.callbacks.ModelSummary
+      init_args:
+        max_depth: 3
+    - class_path: lightning.pytorch.callbacks.LearningRateMonitor
+      init_args:
+        logging_interval: epoch
+    - class_path: lightning.pytorch.callbacks.ModelCheckpoint
+      init_args:
+        monitor: "metrics/val_ap_all"
+        mode: max
+        save_top_k: 1
+        filename: "best-{epoch:02d}-map{metrics/val_ap_all:.3f}"
+        verbose: true
+    # - class_path: lightning.pytorch.callbacks.EarlyStopping
+    #   init_args:
+    #     monitor: "metrics/val_ap_all"
+    #     mode: max        # higher mAP is better
+    #     patience: 2      # stop after 5 epochs without improvement
+    #     min_delta: 1e-4  # ignore negligible changes
+    #     strict: false    # don't crash before metric is first logged
+    #     verbose: true
+  logger:
+    class_path: lightning.pytorch.loggers.wandb.WandbLogger
+    init_args:
+      resume: allow
+      project: "eomt"
+      name: "Test_CB_data"
+model:
+  class_path: training.mask_classification_instance.MaskClassificationInstance
+  init_args:
+    attn_mask_annealing_enabled: False
+    mask_coefficient: 5.0
+    dice_coefficient: 5.0
+    class_coefficient: 2.0
+    no_object_coefficient: 0.1  # raise to ~0.3 to suppress spurious detections
+    lr: 0.7e-5 # Lower learning rate for fine-tuning
+    llrd_l2_enabled: False
+    warmup_steps: [500, 1000]
+    delta_weights: False # Fine-tune from pretrained weights
+    load_ckpt_class_head: False # Ignore classification if other classes compared to COCO dataset
+    #num_classes: 80 # Keep 80 classes to load pretrained weights perfectly
+    ckpt_path: "eomt/odofwqt7/checkpoints/best-epoch=14-mapmetrics/val_ap_all=0.704.ckpt"
+    network:
+      class_path: models.eomt.EoMT
+      init_args:
+        num_q: 200
+        encoder:
+          class_path: models.vit.ViT
+          init_args:
+            backbone_name: facebook/dinov3-vitl16-pretrain-lvd1689m
+data:
+  class_path: datasets.smartrobotics_instance.SmartRoboticsInstance
+  init_args:
+    path: /var/data/datasets/datasets 
+    sub_dirs:
+      - coolblue_challenging_scenarios
+      # - coolblue_2024_12
+      # - coolblue_2023_06_22
+      # - coolblue_2023_07_14
+      # - coolblue_2024_05_27
+      # - coolblue_2024_06
+      # - coolblue_2024_09
+      # - coolblue_2024_10
+      # - coolblue_2024_12
+      # - sr0000319_2025_03
+      # - sr0000631_2025_03
+    batch_size: 4
+    img_size: [640, 640]
+    #num_classes: 80
+
